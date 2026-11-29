@@ -21,7 +21,7 @@ try {
   const [packed] = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary]));
   const expected = [
     'LICENSE', 'NOTICE.md', 'README.md', 'package.json', 'bin/androperator-emulator-tweaks.js',
-    ...['core.js', 'launch.mjs', 'names.js', 'macho.js', 'platform.js', 'png.js', 'profiles.json', 'runtime.js'].map(name => `src/${name}`),
+    ...['core.js', 'names.js', 'macho.js', 'platform.js', 'png.js', 'profiles.json', 'runtime.js'].map(name => `src/${name}`),
     ...['32.png', '128.png', '256.png', 'Emulator.icon/icon.json', 'Emulator.icon/Assets/emulator-symbol.svg'].map(name => `assets/${name}`),
     'assets/launcher/launcher', 'assets/launcher/manifest.json', 'assets/runtime/manifest.json', ...runtimeFiles.map(name => `assets/runtime/${name}`)
   ];

@@ -1,6 +1,6 @@
 {
   "name": "@androperator/emulator-macos-tweaks",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Reversible macOS tweaks for supported Android Emulator builds",
   "type": "module",
   "bin": {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Prepare named emulator launches entirely in the native dispatcher. Reapply to migrate a Node-backed patch while preserving its backup.
+- Accept compatible Apple Silicon builds across SDK major versions. Keep exact backup and restore hashes and retain SDK-update protection for cached launch backends.
+
 ## 1.0.3
 
 - Accept compatible Apple Silicon Android Emulator 37.x builds by validating executable structure and embedded icon allocations instead of requiring an exact revision and whole-executable hash. Preserve exact backups, signing checks and SDK-update protection.
