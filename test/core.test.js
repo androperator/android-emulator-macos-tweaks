@@ -87,7 +87,7 @@ test('SDK discovery respects explicit path then environment precedence',async t=
  assert.equal(await discoverSDK(undefined,{ANDROID_HOME:'/missing',ANDROID_SDK_ROOT:f.sdk}),f.sdk);
  await assert.rejects(discoverSDK('/missing',{ANDROID_HOME:f.sdk}),/not found/);
 });
-test('version metadata must match the supported binary',async t=>{
+test('changed version metadata does not bypass binary structure validation',async t=>{
  const f=await fixture(t);await writeFile(join(f.sdk,'emulator/source.properties'),'Pkg.Revision=99.0.0');await assert.rejects(apply(f),/Unsupported/);assert.deepEqual(await readFile(f.target),f.original);
 });
 test('unsupported Intel binaries can still be inspected',async t=>{
@@ -200,7 +200,7 @@ test('AVD naming upgrades legacy backups, preserves originals and restores the s
  const oldReceipt=await readFile(join(legacy.backup,'receipt.json'));
  const named=await apply({...f,names:'avd'});
  const status=await inspect(f);
- assert.equal(status.names,'avd');assert.equal(status.namingHealthy,true);assert.equal(status.receipt.schema,3);
+ assert.equal(status.names,'avd');assert.equal(status.namingHealthy,true);assert.equal(status.receipt.schema,4);
  assert.deepEqual(await readFile(join(legacy.backup,'receipt.json')),oldReceipt);
  assert.deepEqual(await readFile(join(named.backup,'original')),f.original);
  assert.equal((await apply({...f,names:'avd'})).changed,false);
@@ -212,9 +212,41 @@ test('AVD naming upgrades legacy backups, preserves originals and restores the s
  await restore(f);assert.deepEqual(await readFile(f.target),f.original);
 });
 
-test('missing naming script does not prevent exact restore, and foreign configuration is preserved',async t=>{
+test('reapply migrates a Node-backed naming receipt to a native generation', async t => {
+ const f = await automaticFixture(t);
+ const native = await apply({...f, names:'avd'});
+ const {receipt} = await inspect(f);
+ const namesHash = sha256(Buffer.from('legacy launcher generation'));
+ const legacy = join(await realpath(join(native.backup, '..')), `${receipt.originalHash}-names-${namesHash}`);
+ await cp(native.backup, legacy, {recursive:true});
+ const script = Buffer.from('legacy launch script');
+ const scriptHash = sha256(script);
+ const config = JSON.stringify({schema:1,node:'/missing/node',scriptHash});
+ const configHash = sha256(Buffer.from(config));
+ const installedConfig = join(f.target, '..', '.emulator-tweaks-launch.json');
+ await writeFile(join(legacy,'launch.mjs'),script);
+ await writeFile(join(legacy,'launch.json'),config);
+ await writeFile(installedConfig,config);
+ const legacyReceipt = JSON.stringify({...receipt,directory:undefined,schema:3,namesHash,scriptHash,configHash});
+ await writeFile(join(legacy,'receipt.json'),legacyReceipt);
+
+ assert.equal((await inspect(f)).receipt.schema,3);
+ const upgraded = await apply({...f,names:'avd'});
+ assert.equal(upgraded.changed,true);
+ assert.equal((await inspect(f)).receipt.schema,4);
+ const installed = JSON.parse(await readFile(installedConfig,'utf8'));
+ assert.equal(installed.schema,2);
+ assert.equal('node' in installed,false);
+ assert.equal('script' in installed,false);
+ assert.equal(await readFile(join(legacy,'receipt.json'),'utf8'),legacyReceipt);
+ await restore(f);
+ assert.deepEqual(await readFile(f.target),f.original);
+ await assert.rejects(lstat(installedConfig),/ENOENT/);
+});
+
+test('missing naming configuration does not prevent exact restore, and foreign configuration is preserved',async t=>{
  const f=await automaticFixture(t);const named=await apply({...f,names:'avd'});
- await rm(join(named.backup,'launch.mjs'));
+ await rm(join(named.backup,'launch.json'));
  assert.equal((await inspect(f)).namingHealthy,false);
  await assert.rejects(apply({...f,names:'avd'}),/ENOENT|corrupt/);
  await restore(f);assert.deepEqual(await readFile(f.target),f.original);
@@ -247,8 +279,8 @@ test('naming backend corruption and SDK updates are detected without overwriting
 });
 
 
-test('nearby and different minor versions accept changed binaries with verified icon structure', async t => {
- for (const revision of ['37.1.10', '37.2.1']) {
+test('different minor and major versions accept changed binaries with verified icon structure', async t => {
+ for (const revision of ['37.1.10', '37.2.1', '38.0.0']) {
   const f = await automaticFixture(t);
   await writeFile(join(f.sdk, 'emulator/source.properties'), `Pkg.Revision=${revision}`);
   f.original = Buffer.concat([f.original, Buffer.from('different build')]);
@@ -265,7 +297,7 @@ test('nearby and different minor versions accept changed binaries with verified 
 test('structural compatibility rejects duplicate icons and invalid Mach-O before backup', async t => {
  for (const duplicate of [true, false]) {
   const f = await automaticFixture(t);
-  await writeFile(join(f.sdk, 'emulator/source.properties'), 'Pkg.Revision=37.1.10');
+  await writeFile(join(f.sdk, 'emulator/source.properties'), 'Pkg.Revision=38.0.0');
   const bytes = duplicate ? Buffer.concat([f.original, png(0)]) : Buffer.from(f.original);
   if (!duplicate) bytes.writeUInt32LE(0, 0);
   await writeFile(f.target, bytes);

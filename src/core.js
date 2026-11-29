@@ -7,7 +7,7 @@ import { sha256, patchImages, locateIcons } from './png.js';
 import { macOS } from './platform.js';
 import { addIconHelper } from './macho.js';
 import { readRuntime, copyRuntime, verifyRuntime, runtimeHash } from './runtime.js';
-import { readNamingBundle, configurationHash, verifyNaming, installConfiguration, removeConfiguration } from './names.js';
+import { readNamingBundle, configurationHash, isNamingReceipt, verifyNaming, installConfiguration, removeConfiguration } from './names.js';
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const bundledProfiles = JSON.parse(await readFile(new URL('./profiles.json', import.meta.url)));
 const hashFile = async file => sha256(await readFile(file));
@@ -16,8 +16,8 @@ async function resolveProfile(bytes, revision, profiles, binary) {
   const hash = sha256(bytes);
   const exact = profiles.find(item => item.revision === revision && item.sha256 === hash && item.binary === binary);
   if (exact) return { profile: exact, compatibilityReason: null };
-  const candidates = profiles.filter(item => item.revision.split('.')[0] === revision?.split('.')[0] && item.binary === binary);
-  if (!candidates.length) return { profile: null, compatibilityReason: `Requires an Apple Silicon emulator in a supported major version (${[...new Set(profiles.map(item => item.revision.split('.')[0] + '.x'))].join(', ')}).` };
+  const candidates = profiles.filter(item => item.binary === binary);
+  if (!candidates.length) return { profile: null, compatibilityReason: 'Requires an Apple Silicon emulator at a supported GUI executable path.' };
   let compatibilityReason;
   for (const template of candidates) {
     try {
@@ -80,11 +80,11 @@ export async function inspect({ sdk: explicit, backupDir, profiles = bundledProf
       try {
         if (!(await lstat(receiptPath)).isFile()) throw new Error('Invalid backup receipt');
         const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
-        if (![1, 2, 3].includes(receipt.schema) || receipt.target !== target || receipt.originalHash !== name.slice(0, 64) || !/^[a-f0-9]{64}$/.test(receipt.patchedHash ?? '') || !['prepared','applied','restored'].includes(receipt.state)) throw new Error('Invalid backup receipt');
+        if (![1, 2, 3, 4].includes(receipt.schema) || receipt.target !== target || receipt.originalHash !== name.slice(0, 64) || !/^[a-f0-9]{64}$/.test(receipt.patchedHash ?? '') || !['prepared','applied','restored'].includes(receipt.state)) throw new Error('Invalid backup receipt');
         if (receipt.schema === 1 && name !== receipt.originalHash) throw new Error('Invalid legacy backup directory');
         if (receipt.schema === 2 && (receipt.icons !== 'auto' || name !== `${receipt.originalHash}-automatic-${runtimeHash(receipt.runtime)}`)) throw new Error('Invalid automatic backup directory');
-        if (receipt.schema === 3 && (name !== `${receipt.originalHash}-names-${receipt.namesHash}` || !['auto', 'phone'].includes(receipt.icons) || ![receipt.namesHash, receipt.backendHash, receipt.scriptHash, receipt.configHash].every(hash => /^[a-f0-9]{64}$/.test(hash ?? '')))) throw new Error('Invalid naming backup directory');
-        if (receipt.schema === 3 && receipt.icons === 'auto') runtimeHash(receipt.runtime);
+        if (isNamingReceipt(receipt) && (name !== `${receipt.originalHash}-names-${receipt.namesHash}` || !['auto', 'phone'].includes(receipt.icons) || ![receipt.namesHash, receipt.backendHash, receipt.configHash, ...(receipt.schema === 3 ? [receipt.scriptHash] : [])].every(hash => /^[a-f0-9]{64}$/.test(hash ?? '')))) throw new Error('Invalid naming backup directory');
+        if (isNamingReceipt(receipt) && receipt.icons === 'auto') runtimeHash(receipt.runtime);
         receipts.push({ ...receipt, directory: join(folder, name) });
       } catch (error) {
         throw new Error(`Cannot read backup receipt ${receiptPath}: ${error.message}`);
@@ -92,7 +92,7 @@ export async function inspect({ sdk: explicit, backupDir, profiles = bundledProf
     }
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const configHash = await configurationHash(target);
-  const receipt = receipts.find(record => record.schema === 3 && record.configHash === configHash && [record.patchedHash, record.originalHash].includes(targetHash)) ?? receipts.find(record => record.patchedHash === targetHash) ?? receipts.find(record => record.originalHash === targetHash);
+  const receipt = receipts.find(record => isNamingReceipt(record) && record.configHash === configHash && [record.patchedHash, record.originalHash].includes(targetHash)) ?? receipts.find(record => record.patchedHash === targetHash) ?? receipts.find(record => record.originalHash === targetHash);
   const originalSource = receipt?.patchedHash === targetHash ? join(receipt.directory, 'original') : target;
   const originalBytes = await readFile(originalSource);
   if (receipt?.patchedHash === targetHash && sha256(originalBytes) !== receipt.originalHash) throw new Error('Original backup is corrupt');
@@ -104,13 +104,13 @@ export async function inspect({ sdk: explicit, backupDir, profiles = bundledProf
     catch { runtimeHealthy = false; }
   }
   const icons = state === 'patched' ? (receipt.icons ?? 'phone') : null;
-  const names = state === 'patched' && receipt.schema === 3 ? 'avd' : 'off';
+  const names = state === 'patched' && isNamingReceipt(receipt) ? 'avd' : 'off';
   let namingHealthy = null;
   if (names === 'avd') {
     try { await verifyNaming(receipt); namingHealthy = configHash === receipt.configHash; }
     catch { namingHealthy = false; }
   }
-  return { compatibilityReason, supportedVersions: [...new Set(profiles.map(item => item.revision.split('.')[0] + '.x'))], configHash, names, namingHealthy, icons, runtimeHealthy, sdk, revision, target, targetHash, storage, folder, targetId, state, receipt, profile, adapter, mode: info.mode & 0o777, receipts };
+  return { compatibilityReason, supportedVersions: ['Apple Silicon builds with compatible binary and icons'], configHash, names, namingHealthy, icons, runtimeHealthy, sdk, revision, target, targetHash, storage, folder, targetId, state, receipt, profile, adapter, mode: info.mode & 0o777, receipts };
 }
 
 async function withLock(context, operation) {
@@ -153,13 +153,14 @@ export async function apply(options = {}) {
   const profile = context.profile;
   if (!profile) throw new Error(`Unsupported emulator ${context.revision ?? 'version'} (${context.targetHash}). No files changed. ${context.compatibilityReason}`);
   const bundle = icons === 'auto' ? await readRuntime(runtimeDirectory, context.adapter) : null;
-  const naming = names === 'avd' ? await readNamingBundle(options.packageRoot ?? packageRoot, context.adapter, options.nodePath) : null;
+  const naming = names === 'avd' ? await readNamingBundle(options.packageRoot ?? packageRoot, context.adapter) : null;
+  if (naming && !context.revision) throw new Error('Cannot verify the installed SDK revision for AVD naming');
   const namesHash = naming ? sha256(Buffer.from(JSON.stringify([naming.hash, icons, bundle?.hash ?? null]))) : null;
   const directory = join(context.folder, naming ? `${originalHash}-names-${namesHash}` : icons === 'auto' ? `${originalHash}-automatic-${bundle.hash}` : originalHash);
   return withLock(context, async () => {
     await context.adapter.verify(context.target);
     const activeConfig = await configurationHash(context.target);
-    if (activeConfig && !context.receipts.some(record => record.schema === 3 && record.configHash === activeConfig)) throw new Error('Unrecognized naming configuration; nothing overwritten');
+    if (activeConfig && !context.receipts.some(record => isNamingReceipt(record) && record.configHash === activeConfig)) throw new Error('Unrecognized naming configuration; nothing overwritten');
     const existing = context.receipts.find(record => record.directory === directory);
     if (existing) {
       if (await hashFile(join(directory, 'original')) !== originalHash) throw new Error('Original backup is corrupt; refusing to replace it');
@@ -168,12 +169,12 @@ export async function apply(options = {}) {
         await verifyRuntime(join(directory, 'runtime'), existing.runtime);
         await context.adapter.verify(join(directory, 'runtime/helper.dylib'));
       }
-      if (existing.schema === 3) {
+      if (isNamingReceipt(existing)) {
         await verifyNaming(existing);
         await context.adapter.verify(join(directory, 'backend'));
         await installConfiguration(context, existing);
       }
-      if (context.targetHash === existing.patchedHash && (existing.schema !== 3 || activeConfig === existing.configHash)) return { ...context, changed: false };
+      if (context.targetHash === existing.patchedHash && (!isNamingReceipt(existing) || activeConfig === existing.configHash)) return { ...context, changed: false };
       await replace(context, join(directory, 'patched'), existing.patchedHash);
       if (!naming) await removeConfiguration(context);
       await atomicJSON(join(directory, 'receipt.json'), { ...existing, directory: undefined, state: 'applied' });
@@ -202,16 +203,15 @@ export async function apply(options = {}) {
     if (naming) {
       const backend = join(preparation, 'backend');
       await rename(candidate, backend);
-      const backendHash = await hashFile(backend), scriptHash = sha256(naming.script);
-      await writeFile(join(preparation, 'launch.mjs'), naming.script, { mode: 0o600 });
-      const configuration = { schema: 1, sdk: context.sdk, target: context.target, directory, revision: context.revision, node: naming.node, script: join(directory, 'launch.mjs'), backend: join(directory, 'backend'), backendHash, scriptHash };
+      const backendHash = await hashFile(backend);
+      const configuration = { schema: 2, sdk: context.sdk, target: context.target, directory, revision: context.revision, backendHash };
       await atomicJSON(join(preparation, 'launch.json'), configuration);
-      namingFields = { namesHash, backendHash, scriptHash, configHash: await hashFile(join(preparation, 'launch.json')) };
+      namingFields = { namesHash, backendHash, configHash: await hashFile(join(preparation, 'launch.json')) };
       await context.adapter.copy(naming.launcher, candidate);
       await context.adapter.sign(backup, candidate, preparation);
     }
     const patchedHash = await hashFile(candidate);
-    const receipt = { schema: naming ? 3 : bundle ? 2 : 1, target: context.target, revision: context.revision, build: profile.build, originalHash, patchedHash, state: 'prepared', created: new Date().toISOString(), slots, ...(bundle ? { icons, runtime: bundle.manifest } : {}), ...(naming ? { icons, ...namingFields } : {}) };
+    const receipt = { schema: naming ? 4 : bundle ? 2 : 1, target: context.target, revision: context.revision, build: profile.build, originalHash, patchedHash, state: 'prepared', created: new Date().toISOString(), slots, ...(bundle ? { icons, runtime: bundle.manifest } : {}), ...(naming ? { icons, ...namingFields } : {}) };
     for (const file of [backup, candidate]) {
       const handle = await open(file, 'r');
       try { await handle.sync(); } finally { await handle.close(); }
