@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.4
 
 - Prepare named emulator launches entirely in the native dispatcher. Reapply to migrate a Node-backed patch while preserving its backup.
 - Accept compatible Apple Silicon builds across SDK major versions. Keep exact backup and restore hashes and retain SDK-update protection for cached launch backends.
